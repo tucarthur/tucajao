@@ -35,6 +35,13 @@ from sklearn.metrics import (
     f1_score, roc_auc_score, accuracy_score
 )
 
+# Load environment variables — must happen before wandb import so WANDB_API_KEY is set
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 # Optional wandb
 try:
     import wandb
@@ -57,6 +64,31 @@ logger = logging.getLogger(__name__)
 
 
 # ------------------------------
+# WandB login
+# ------------------------------
+def setup_wandb() -> bool:
+    """Login to WandB using WANDB_API_KEY from environment / .env file."""
+    if not WANDB_AVAILABLE:
+        logger.warning("wandb not installed — skipping WandB setup.")
+        return False
+
+    api_key = os.environ.get("WANDB_API_KEY", "").strip()
+    if not api_key:
+        logger.warning(
+            "WANDB_API_KEY not found in environment / .env — WandB logging disabled."
+        )
+        return False
+
+    try:
+        wandb.login(key=api_key, relogin=True)
+        logger.info("WandB login successful.")
+        return True
+    except Exception as e:
+        logger.warning(f"WandB login failed: {e} — continuing without WandB.")
+        return False
+
+
+# ------------------------------
 # Configuration class
 # ------------------------------
 class Config:
@@ -67,6 +99,10 @@ class Config:
         self.image_base_dir = args.image_base_dir
         self.output_dir = args.output_dir
         os.makedirs(self.output_dir, exist_ok=True)
+
+        # Predictions output dir
+        self.predictions_dir = args.predictions_dir
+        os.makedirs(self.predictions_dir, exist_ok=True)
 
         # Column names
         self.col_filepath = args.col_filepath
@@ -91,7 +127,6 @@ class Config:
             "swin_tiny_patch4_window7_224.ms_in22k_ft_in1k": "Swin-T",
             "vit_base_patch16_224.augreg2_in21k_ft_in1k": "ViT-B/16",
         }
-        # If user specified a subset of models, filter
         if args.models:
             filtered = {}
             for m in args.models.split(','):
@@ -111,18 +146,15 @@ class Config:
             {"name": "D_full_pipeline", "use_aug": True,  "extra_transforms": ["standard"]},
         ]
 
-        # WandB
-        self.use_wandb = args.use_wandb and WANDB_AVAILABLE
+        # WandB — enabled by default when credentials are available
+        self.use_wandb = (not args.no_wandb) and WANDB_AVAILABLE
         self.wandb_project = args.wandb_project
         self.wandb_entity = args.wandb_entity if args.wandb_entity else None
 
         # Misc
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.seed = args.seed
-
-        # Stages
         self.stage = args.stage
-
         self.verbose = args.verbose
 
     def __repr__(self):
@@ -158,9 +190,7 @@ def load_csv(cfg: Config) -> pd.DataFrame:
     df["year"] = df[cfg.col_date].dt.year
     df["is_synthetic"] = False
 
-    # If path column contains relative paths, prepend base directory
     if cfg.image_base_dir:
-        # Check if paths are already absolute
         sample_path = df[cfg.col_filepath].iloc[0]
         if not os.path.isabs(sample_path):
             df[cfg.col_filepath] = df[cfg.col_filepath].apply(
@@ -186,7 +216,6 @@ def load_augmented_csv(cfg: Config) -> Optional[pd.DataFrame]:
             "Augmented CSV must have a 'fold_year' column indicating which LOYO "
             "fold each synthetic image belongs to."
         )
-    # Prepend base dir to paths if needed
     if cfg.image_base_dir:
         sample_path = aug[cfg.col_filepath].iloc[0]
         if not os.path.isabs(sample_path):
@@ -220,7 +249,6 @@ class FloodDataset(Dataset):
             image = Image.open(img_path).convert("RGB")
         except Exception as e:
             logger.error(f"Error loading image {img_path}: {e}")
-            # Fallback to a blank image
             image = Image.new("RGB", (self.cfg.image_size, self.cfg.image_size))
         if self.transform:
             image = self.transform(image)
@@ -294,25 +322,49 @@ def evaluate(model, dataloader, criterion, device, verbose=False):
 # ------------------------------
 # LOYO cross-validation
 # ------------------------------
-def run_loyo(cfg: Config, df_main: pd.DataFrame, df_aug: Optional[pd.DataFrame], model_name: str, model_label: str):
+def run_loyo(
+    cfg: Config,
+    df_main: pd.DataFrame,
+    df_aug: Optional[pd.DataFrame],
+    model_name: str,
+    model_label: str,
+):
     logger.info(f"Running LOYO for model: {model_label} ({model_name})")
     years = sorted(df_main['year'].unique())
     results = {}
 
+    # One WandB run per model
+    run = None
+    if cfg.use_wandb:
+        run = wandb.init(
+            project=cfg.wandb_project,
+            entity=cfg.wandb_entity,
+            name=f"loyo_{model_label.replace('/', '_')}",
+            config={
+                "model_name": model_name,
+                "model_label": model_label,
+                "image_size": cfg.image_size,
+                "batch_size": cfg.batch_size,
+                "num_epochs": cfg.num_epochs,
+                "lr": cfg.lr,
+                "lr_min": cfg.lr_min,
+                "weight_decay": cfg.weight_decay,
+                "early_stopping_patience": cfg.early_stopping_patience,
+                "seed": cfg.seed,
+            },
+            reinit=True,
+        )
+
     for test_year in years:
         logger.info(f"  Fold: test_year = {test_year}")
-        # Split data
         train_df = df_main[df_main['year'] != test_year].copy()
         test_df = df_main[df_main['year'] == test_year].copy()
 
-        # Optionally add augmented data (only for training, respecting fold_year)
-        if df_aug is not None and cfg.ablation_conditions[0]['use_aug']:  # FIXME: This is simplistic; ablation logic should be separate
-            # For LOYO, we only add augmented images that are not from the held-out year
+        if df_aug is not None and cfg.ablation_conditions[0]['use_aug']:
             aug_train = df_aug[df_aug['fold_year'] != test_year].copy()
             train_df = pd.concat([train_df, aug_train], ignore_index=True)
             logger.debug(f"    Added {len(aug_train)} augmented images to training set")
 
-        # Transforms
         train_transform = transforms.Compose([
             transforms.Resize((cfg.image_size, cfg.image_size)),
             transforms.RandomHorizontalFlip(),
@@ -336,6 +388,8 @@ def run_loyo(cfg: Config, df_main: pd.DataFrame, df_aug: Optional[pd.DataFrame],
                                  num_workers=cfg.num_workers, pin_memory=True)
 
         num_classes = len(train_dataset.classes)
+        idx_to_class = train_dataset.idx_to_class
+
         model = get_model(model_name, num_classes, cfg.device)
         criterion = nn.CrossEntropyLoss()
         optimizer = optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -346,39 +400,101 @@ def run_loyo(cfg: Config, df_main: pd.DataFrame, df_aug: Optional[pd.DataFrame],
         best_model_state = None
 
         for epoch in range(1, cfg.num_epochs + 1):
-            train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer,
-                                                    cfg.device, epoch, verbose=cfg.verbose)
+            train_loss, train_acc = train_one_epoch(
+                model, train_loader, criterion, optimizer,
+                cfg.device, epoch, verbose=cfg.verbose
+            )
             test_loss, test_acc, _, _ = evaluate(model, test_loader, criterion, cfg.device)
             scheduler.step()
 
-            logger.info(f"    Epoch {epoch}/{cfg.num_epochs} - Train Loss: {train_loss:.4f} Acc: {train_acc:.2f}% | Val Loss: {test_loss:.4f} Acc: {test_acc:.2f}%")
+            logger.info(
+                f"    Epoch {epoch}/{cfg.num_epochs} — "
+                f"Train Loss: {train_loss:.4f} Acc: {train_acc:.2f}% | "
+                f"Val Loss: {test_loss:.4f} Acc: {test_acc:.2f}%"
+            )
+
+            # Log per-epoch metrics to WandB
+            if run is not None:
+                run.log({
+                    f"fold_{test_year}/train_loss": train_loss,
+                    f"fold_{test_year}/train_acc": train_acc,
+                    f"fold_{test_year}/val_loss": test_loss,
+                    f"fold_{test_year}/val_acc": test_acc,
+                    f"fold_{test_year}/epoch": epoch,
+                })
 
             if test_acc > best_acc:
                 best_acc = test_acc
                 patience_counter = 0
-                best_model_state = model.state_dict().copy()
+                best_model_state = {k: v.clone() for k, v in model.state_dict().items()}
             else:
                 patience_counter += 1
                 if patience_counter >= cfg.early_stopping_patience:
                     logger.info(f"    Early stopping at epoch {epoch}")
                     break
 
-        # Load best model and evaluate on test set
+        # Evaluate best model on test fold
         model.load_state_dict(best_model_state)
         _, test_acc, preds, targets = evaluate(model, test_loader, criterion, cfg.device)
-        logger.info(f"    Final test accuracy for year {test_year}: {test_acc:.2f}%")
+        fold_f1 = f1_score(targets, preds, average='weighted')
+
+        logger.info(
+            f"    Final test accuracy for year {test_year}: {test_acc:.2f}% | F1: {fold_f1:.4f}"
+        )
+
+        # Log per-fold summary metrics
+        if run is not None:
+            run.log({
+                f"fold_{test_year}/best_val_acc": test_acc,
+                f"fold_{test_year}/best_val_f1": fold_f1,
+            })
+
         results[test_year] = {
             'accuracy': test_acc,
+            'f1': fold_f1,
             'predictions': preds,
-            'targets': targets
+            'targets': targets,
+            'idx_to_class': idx_to_class,
         }
 
-    # Compute overall metrics
+        # -----------------------------------------------
+        # Save predictions for this fold to CSV
+        # -----------------------------------------------
+        pred_labels = [idx_to_class[int(p)] for p in preds]
+        true_labels = [idx_to_class[int(t)] for t in targets]
+        pred_df = pd.DataFrame({
+            'year': test_year,
+            'true_label': true_labels,
+            'predicted_label': pred_labels,
+        })
+        safe_model_label = model_label.replace('/', '_').replace(' ', '_')
+        pred_path = Path(cfg.predictions_dir) / f"{safe_model_label}_year{test_year}.csv"
+        pred_df.to_csv(pred_path, index=False)
+        logger.info(f"    Saved predictions → {pred_path}")
+
+    # Overall metrics across all folds
     all_preds = np.concatenate([res['predictions'] for res in results.values()])
     all_targets = np.concatenate([res['targets'] for res in results.values()])
     overall_acc = accuracy_score(all_targets, all_preds)
     overall_f1 = f1_score(all_targets, all_preds, average='weighted')
-    logger.info(f"Overall LOYO results for {model_label}: Accuracy: {overall_acc*100:.2f}%, F1: {overall_f1:.4f}")
+
+    logger.info(
+        f"Overall LOYO — {model_label}: "
+        f"Accuracy: {overall_acc*100:.2f}%, F1: {overall_f1:.4f}"
+    )
+
+    # Log overall summary and finish run
+    if run is not None:
+        run.summary["overall_accuracy"] = overall_acc * 100
+        run.summary["overall_f1"] = overall_f1
+        # Also log a per-fold accuracy table
+        fold_table = wandb.Table(
+            columns=["year", "accuracy", "f1"],
+            data=[[yr, res['accuracy'], res['f1']] for yr, res in results.items()]
+        )
+        run.log({"loyo_fold_results": fold_table})
+        run.finish()
+
     return overall_acc, overall_f1
 
 
@@ -388,33 +504,42 @@ def run_loyo(cfg: Config, df_main: pd.DataFrame, df_aug: Optional[pd.DataFrame],
 def run_ablation(cfg: Config, df_main: pd.DataFrame, df_aug: Optional[pd.DataFrame]):
     logger.info("Starting ablation study")
     results = {}
-    # For ablation, we use a single model (e.g., ResNet-50) to compare conditions
     model_name = "resnet50.a1_in1k"
     model_label = "ResNet-50"
 
+    # One WandB run for the whole ablation
+    run = None
+    if cfg.use_wandb:
+        run = wandb.init(
+            project=cfg.wandb_project,
+            entity=cfg.wandb_entity,
+            name="ablation_study",
+            config={
+                "model_name": model_name,
+                "image_size": cfg.image_size,
+                "batch_size": cfg.batch_size,
+                "num_epochs": cfg.num_epochs,
+                "lr": cfg.lr,
+                "seed": cfg.seed,
+            },
+            reinit=True,
+        )
+
     for condition in cfg.ablation_conditions:
         logger.info(f"Running condition: {condition['name']}")
-        # Update config temporarily for this condition
         use_aug = condition['use_aug']
         extra_transforms = condition['extra_transforms']
 
-        # For ablation, we can use a simpler split: e.g., train on all but one year as validation
-        # Or use LOYO as before. Here we'll do a simple train/val split by year.
         years = sorted(df_main['year'].unique())
-        # Use last year as test, rest as train
         test_year = years[-1]
         train_df = df_main[df_main['year'] != test_year].copy()
         test_df = df_main[df_main['year'] == test_year].copy()
 
         if use_aug and df_aug is not None:
-            # For ablation, we add all augmented data (no LOYO restriction) because we are just comparing methods
             train_df = pd.concat([train_df, df_aug], ignore_index=True)
             logger.debug(f"    Added {len(df_aug)} augmented images to training set")
 
-        # Transforms
-        base_transform = [
-            transforms.Resize((cfg.image_size, cfg.image_size)),
-        ]
+        base_transform = [transforms.Resize((cfg.image_size, cfg.image_size))]
         if "standard" in extra_transforms:
             base_transform.extend([
                 transforms.RandomHorizontalFlip(),
@@ -450,15 +575,26 @@ def run_ablation(cfg: Config, df_main: pd.DataFrame, df_aug: Optional[pd.DataFra
         best_model_state = None
 
         for epoch in range(1, cfg.num_epochs + 1):
-            train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer,
-                                                    cfg.device, epoch, verbose=cfg.verbose)
+            train_loss, train_acc = train_one_epoch(
+                model, train_loader, criterion, optimizer,
+                cfg.device, epoch, verbose=cfg.verbose
+            )
             test_loss, test_acc, _, _ = evaluate(model, test_loader, criterion, cfg.device)
             scheduler.step()
+
+            if run is not None:
+                run.log({
+                    f"{condition['name']}/train_loss": train_loss,
+                    f"{condition['name']}/train_acc": train_acc,
+                    f"{condition['name']}/val_loss": test_loss,
+                    f"{condition['name']}/val_acc": test_acc,
+                    f"{condition['name']}/epoch": epoch,
+                })
 
             if test_acc > best_acc:
                 best_acc = test_acc
                 patience_counter = 0
-                best_model_state = model.state_dict().copy()
+                best_model_state = {k: v.clone() for k, v in model.state_dict().items()}
             else:
                 patience_counter += 1
                 if patience_counter >= cfg.early_stopping_patience:
@@ -470,6 +606,17 @@ def run_ablation(cfg: Config, df_main: pd.DataFrame, df_aug: Optional[pd.DataFra
     logger.info("Ablation results:")
     for cond, acc in results.items():
         logger.info(f"  {cond}: {acc:.2f}%")
+
+    if run is not None:
+        ablation_table = wandb.Table(
+            columns=["condition", "best_val_accuracy"],
+            data=[[cond, acc] for cond, acc in results.items()]
+        )
+        run.log({"ablation_results": ablation_table})
+        for cond, acc in results.items():
+            run.summary[f"ablation/{cond}_best_acc"] = acc
+        run.finish()
+
     return results
 
 
@@ -481,7 +628,6 @@ def run_eda(cfg: Config, df_main: pd.DataFrame):
     output_dir = Path(cfg.output_dir)
     output_dir.mkdir(exist_ok=True)
 
-    # Class distribution overall
     fig, axes = plt.subplots(1, 2, figsize=(14, 4))
     class_counts = df_main[cfg.col_label].value_counts().sort_index()
     axes[0].bar(class_counts.index.astype(str), class_counts.values, color="steelblue")
@@ -491,7 +637,6 @@ def run_eda(cfg: Config, df_main: pd.DataFrame):
     for i, v in enumerate(class_counts.values):
         axes[0].text(i, v + 1, str(v), ha="center", fontsize=9)
 
-    # Class distribution per year
     pivot = df_main.groupby(["year", cfg.col_label]).size().unstack(fill_value=0)
     pivot.plot(kind="bar", ax=axes[1], colormap="tab10")
     axes[1].set_title("Class distribution per year")
@@ -505,7 +650,6 @@ def run_eda(cfg: Config, df_main: pd.DataFrame):
     logger.info(f"Saved EDA plot to {output_dir / 'eda_class_distribution.png'}")
     plt.close()
 
-    # Sample images per class
     CLASSES = sorted(df_main[cfg.col_label].unique())
     N_SAMPLES = 4
     fig, axes = plt.subplots(len(CLASSES), N_SAMPLES, figsize=(N_SAMPLES * 3, len(CLASSES) * 3))
@@ -549,6 +693,8 @@ def main():
                         help="Base directory to prepend to relative image paths in CSV")
     parser.add_argument("--output_dir", type=str, default="./outputs",
                         help="Output directory for results and plots")
+    parser.add_argument("--predictions_dir", type=str, default="./predictions",
+                        help="Directory where per-fold prediction CSVs are saved")
 
     # CSV column names
     parser.add_argument("--col_filepath", type=str, default="path",
@@ -574,9 +720,9 @@ def main():
     # Ablation
     parser.add_argument("--skip_ablation", action="store_true",
                         help="Skip ablation study")
-    # WandB
-    parser.add_argument("--use_wandb", action="store_true",
-                        help="Enable Weights & Biases logging")
+    # WandB — enabled by default; pass --no_wandb to disable
+    parser.add_argument("--no_wandb", action="store_true",
+                        help="Disable Weights & Biases logging (enabled by default when WANDB_API_KEY is set)")
     parser.add_argument("--wandb_project", type=str, default="flood-classification",
                         help="WandB project name")
     parser.add_argument("--wandb_entity", type=str, default="",
@@ -591,10 +737,15 @@ def main():
     args = parser.parse_args()
     cfg = Config(args)
 
-    # Setup
+    # WandB login from .env / environment
+    if cfg.use_wandb:
+        cfg.use_wandb = setup_wandb()
+
     set_seed(cfg.seed)
     logger.info(f"Configuration: {cfg}")
     logger.info(f"Device: {cfg.device}")
+    logger.info(f"WandB enabled: {cfg.use_wandb}")
+    logger.info(f"Predictions will be saved to: {cfg.predictions_dir}")
 
     # Load data
     df_main = load_csv(cfg)
@@ -612,13 +763,27 @@ def main():
             acc, f1 = run_loyo(cfg, df_main, df_aug, model_name, model_label)
             all_results[model_label] = {'accuracy': acc, 'f1': f1}
 
-        # Print summary table
-        logger.info("\n" + "="*50)
+        logger.info("\n" + "=" * 50)
         logger.info("Final LOYO Results Summary:")
         logger.info(f"{'Model':<25} {'Accuracy (%)':<15} {'F1 Score':<10}")
         for name, res in all_results.items():
             logger.info(f"{name:<25} {res['accuracy']*100:>14.2f} {res['f1']:>10.4f}")
-        logger.info("="*50)
+        logger.info("=" * 50)
+
+        # Log the cross-model summary to a final WandB run
+        if cfg.use_wandb:
+            summary_run = wandb.init(
+                project=cfg.wandb_project,
+                entity=cfg.wandb_entity,
+                name="loyo_summary",
+                reinit=True,
+            )
+            summary_table = wandb.Table(
+                columns=["model", "accuracy_pct", "f1"],
+                data=[[n, r['accuracy'] * 100, r['f1']] for n, r in all_results.items()]
+            )
+            summary_run.log({"loyo_model_comparison": summary_table})
+            summary_run.finish()
 
     # Ablation study
     if not args.skip_ablation and cfg.stage in ["ablation", "all"]:
